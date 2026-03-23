@@ -1,0 +1,15 @@
+﻿
+D:\Projects\Device Room  System\frontend\src\pages\Home.tsx
+   15:58  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+   86:27  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+  101:71  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+
+D:\Projects\Device Room  System\frontend\src\pages\Room.tsx
+  31:57  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+  43:42  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+  47:43  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+  56:42  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+  77:30  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any
+
+Γ£û 8 problems (8 errors, 0 warnings)
+
