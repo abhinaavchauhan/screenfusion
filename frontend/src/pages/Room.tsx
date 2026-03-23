@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { socket } from '../lib/socket';
-import { Play, Pause, AlertCircle, Settings2, RefreshCw } from 'lucide-react';
+import { Play, Pause, AlertCircle, Settings2, X, Volume2, VolumeX } from 'lucide-react';
 import { motion } from 'framer-motion';
 
 type PlaybackState = {
@@ -22,8 +22,15 @@ export default function Room() {
     const [error, setError] = useState<string>('');
     const [gridOverride, setGridOverride] = useState<string | null>(null);
 
+    const [showControls, setShowControls] = useState(true);
+    const [duration, setDuration] = useState(0);
+    const [localCurrentTime, setLocalCurrentTime] = useState(0);
+    const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+    const [volume, setVolume] = useState(1);
+
     const videoRef = useRef<HTMLVideoElement>(null);
     const [isReady, setIsReady] = useState(false);
+    const navigate = useNavigate();
 
     useEffect(() => {
         if (!roomId) return;
@@ -34,7 +41,10 @@ export default function Room() {
                 setDevicesCount(response.devicesCount);
                 setVideoUrl(response.videoUrl);
                 if (response.gridOverride !== undefined) setGridOverride(response.gridOverride);
-                if (response.playback !== undefined) setPlayback(response.playback);
+                if (response.playback !== undefined) {
+                    setPlayback(response.playback);
+                    setLocalCurrentTime(response.playback.currentTime);
+                }
             } else {
                 setError(response.error);
             }
@@ -44,12 +54,13 @@ export default function Room() {
             setDevicesCount(data.devicesCount);
         });
 
-        socket.on('sync_playback', (data: { action: 'play' | 'pause'; currentTime: number; serverTimestamp: number }) => {
-            setPlayback({
-                isPlaying: data.action === 'play',
+        socket.on('sync_playback', (data: { action: 'play' | 'pause' | 'sync' | 'seek'; currentTime: number; serverTimestamp: number }) => {
+            setPlayback(prev => ({
+                isPlaying: data.action === 'play' ? true : data.action === 'pause' ? false : prev.isPlaying,
                 currentTime: data.currentTime,
                 timestamp: data.serverTimestamp
-            });
+            }));
+            setLocalCurrentTime(data.currentTime);
             syncVideo(data);
         });
 
@@ -74,13 +85,23 @@ export default function Room() {
         });
     };
 
-    const syncVideo = (data: { action: 'play' | 'pause'; currentTime: number }) => {
+    const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+        if (!isHost || !videoRef.current) return;
+        const time = parseFloat(e.target.value);
+        setLocalCurrentTime(time);
+        socket.emit('host_control', {
+            roomId,
+            action: 'seek',
+            currentTime: time
+        });
+    };
+
+    const syncVideo = (data: { action: 'play' | 'pause' | 'sync' | 'seek'; currentTime: number }) => {
         if (!videoRef.current) return;
         const { action, currentTime } = data;
 
-        // Force time update if the local time is significantly out of sync with the broadcasted master time
         const localTime = videoRef.current.currentTime;
-        if (Math.abs(localTime - currentTime) > 0.3) {
+        if (action === 'seek' || Math.abs(localTime - currentTime) > 0.4) {
             videoRef.current.currentTime = currentTime;
         }
 
@@ -92,12 +113,47 @@ export default function Room() {
         }
     };
 
-    // Periodic aggressive syncing while playing
+    useEffect(() => {
+        const video = videoRef.current;
+        if (!video) return;
+
+        const handleTimeUpdate = () => {
+            setLocalCurrentTime(video.currentTime);
+        };
+
+        const handleDurationChange = () => {
+            setDuration(video.duration);
+        };
+
+        video.addEventListener('timeupdate', handleTimeUpdate);
+        video.addEventListener('durationchange', handleDurationChange);
+        return () => {
+            video.removeEventListener('timeupdate', handleTimeUpdate);
+            video.removeEventListener('durationchange', handleDurationChange);
+        };
+    }, [isReady]);
+
+    const resetControlsTimeout = () => {
+        setShowControls(true);
+        if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
+        controlsTimeoutRef.current = setTimeout(() => {
+            if (playback.isPlaying) setShowControls(false);
+        }, 3000);
+    };
+
+    useEffect(() => {
+        window.addEventListener('mousemove', resetControlsTimeout);
+        window.addEventListener('touchstart', resetControlsTimeout);
+        return () => {
+            window.removeEventListener('mousemove', resetControlsTimeout);
+            window.removeEventListener('touchstart', resetControlsTimeout);
+        };
+    }, [playback.isPlaying]);
+
     useEffect(() => {
         if (!isHost || !playback.isPlaying || !videoRef.current) return;
 
         const interval = setInterval(() => {
-            // Host sends continuous time updates specifically for syncing slave video positions
             socket.emit('host_control', {
                 roomId,
                 action: 'sync',
@@ -108,19 +164,27 @@ export default function Room() {
         return () => clearInterval(interval);
     }, [isHost, playback.isPlaying, roomId]);
 
-    // Calculate Grid Layout dynamically
+    const formatTime = (seconds: number) => {
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor((seconds % 3600) / 60);
+        const s = Math.floor(seconds % 60);
+        return [h, m, s]
+            .map(v => v < 10 ? "0" + v : v)
+            .filter((v, i) => v !== "00" || i > 0)
+            .join(":");
+    };
+
     const getGridLayout = () => {
         if (gridOverride) {
-            const [c, r] = gridOverride.split('x').map(Number);
-            return { cols: c, rows: r };
+            const [cols, rows] = gridOverride.split('x').map(Number);
+            return { cols, rows };
         }
 
         if (devicesCount <= 1) return { cols: 1, rows: 1 };
-        if (devicesCount === 2) return { cols: 2, rows: 2 }; // Requested layout logic
+        if (devicesCount === 2) return { cols: 2, rows: 1 };
         if (devicesCount === 3) return { cols: 3, rows: 1 };
-        if (devicesCount === 4) return { cols: 4, rows: 4 }; // Requested layout logic
+        if (devicesCount === 4) return { cols: 2, rows: 2 };
 
-        // General formula for > 4
         const cols = Math.ceil(Math.sqrt(devicesCount));
         const rows = Math.ceil(devicesCount / cols);
         return { cols, rows };
@@ -140,11 +204,9 @@ export default function Room() {
     const r = deviceIndex !== null ? Math.floor(deviceIndex / cols) : 0;
 
     return (
-        <>
-            {/* Render Waiting Dashboard / Pre-flight Screen when not ready */}
+        <div className="h-screen w-screen bg-black relative overflow-hidden flex items-center justify-center font-sans text-white">
             {(!playback.isPlaying && !isReady) && (
-                <div className="flex min-h-screen flex-col bg-neutral-900 border-t-4 border-[#e50914] p-6 lg:p-12 relative z-50">
-                    {/* Abstract background elements */}
+                <div className="absolute inset-0 flex flex-col bg-neutral-900 border-t-4 border-[#e50914] p-6 lg:p-12 z-[100]">
                     <div className="absolute top-[-50px] right-[-50px] w-64 h-64 bg-[#e50914] blur-[120px] rounded-full opacity-10 pointer-events-none" />
 
                     <header className="flex justify-between items-center mb-12 relative z-10">
@@ -162,9 +224,7 @@ export default function Room() {
 
                     <div className="flex-1 flex flex-col items-center justify-center relative z-10">
                         <div className="max-w-md w-full text-center space-y-6">
-
                             <div className="inline-flex h-24 w-24 rounded-full bg-neutral-800/50 border border-neutral-700/50 items-center justify-center mb-6 relative">
-                                {/* Spinner */}
                                 <div className="absolute inset-0 rounded-full border-t-2 border-[#e50914] animate-spin"></div>
                                 <span className="text-4xl">📱</span>
                             </div>
@@ -199,97 +259,169 @@ export default function Room() {
                                             <option value="auto">Auto-Grid ({cols}x{rows})</option>
                                             <option value="1x1">1x1 Grid</option>
                                             <option value="2x2">2x2 Grid</option>
+                                            <option value="2x1">2x1 Grid</option>
+                                            <option value="3x1">3x1 (Triple)</option>
                                         </select>
                                     </span>
-                                    {isHost && (
-                                        <button
-                                            onClick={() => setDevicesCount((prev) => prev === 2 ? 1 : prev === 1 ? 4 : 2)}
-                                            className="flex items-center text-[#e50914] hover:bg-[#e50914]/20 transition bg-[#e50914]/10 px-3 py-1.5 rounded-full font-medium"
-                                        >
-                                            <RefreshCw className="w-3 h-3 mr-2" />
-                                            Simulate {devicesCount === 1 ? '4' : devicesCount === 4 ? '2' : '1'} Connects
-                                        </button>
-                                    )}
                                 </div>
                             </div>
 
                             {isHost && (
-                                <motion.button
-                                    whileHover={{ scale: 1.05 }}
-                                    whileTap={{ scale: 0.95 }}
+                                <button
                                     onClick={() => {
-                                        // Force ready state immediately to mount the video fully, 
-                                        // then fire the socket event to sync play
                                         setIsReady(true);
-                                        // slight timeout ensures React paints the videoDOM and binds the Ref
                                         setTimeout(() => togglePlay(), 100);
                                     }}
                                     className="w-full bg-[#e50914] text-white rounded-2xl py-5 font-semibold text-lg hover:bg-[#ff1a2b] shadow-[0_4px_30px_rgba(229,9,20,0.3)] transition flex items-center justify-center group"
                                 >
                                     <Play className="w-5 h-5 mr-3 group-hover:fill-white" />
                                     Start Merge Playback
-                                </motion.button>
+                                </button>
                             )}
-
-                            {!isHost && (
-                                <p className="text-sm text-neutral-500 animate-pulse">
-                                    Keep screen active. Playback will begin automatically.
-                                </p>
-                            )}
-
                         </div>
-                    </div>
-
-                    {/* Placement Guide overlay for calibration */}
-                    <div className="absolute inset-0 pointer-events-none opacity-5 flex flex-col justify-between p-8 z-0">
-                        <div className="text-9xl font-black">L</div>
-                        <div className="text-9xl font-black text-right">R</div>
                     </div>
                 </div>
             )}
 
-            {/* Preload video but pause it if not playing */}
-            <div className={`h-screen w-screen bg-black relative overflow-hidden flex items-center justify-center ${(!playback.isPlaying && !isReady) ? 'hidden' : ''}`}>
-                {/* 
-                  Slicing Logic implemented via inline CSS.
-                  The Video container expands to the exact multiple of devices, 
-                  and is translated to show only this device's sector.
-                */}
-                <div
-                    className="absolute transition-all duration-700 ease-in-out"
-                    style={{
-                        width: `${cols * 100}vw`,
-                        height: `${rows * 100}vh`,
-                        left: `-${c * 100}vw`,
-                        top: `-${r * 100}vh`,
-                    }}
-                >
-                    <video
-                        ref={videoRef}
-                        src={videoUrl}
-                        className="w-full h-full object-cover"
-                        playsInline
-                        muted={!isHost} // Sub-devices often need to be muted to prevent echo syncing, audio usually played from Master
-                    />
-                </div>
+            <div
+                className="absolute transition-all duration-700 ease-in-out pointer-events-none"
+                style={{
+                    width: `${cols * 100}vw`,
+                    height: `${rows * 100}vh`,
+                    left: `-${c * 100}vw`,
+                    top: `-${r * 100}vh`,
+                }}
+            >
+                <video
+                    ref={videoRef}
+                    src={videoUrl}
+                    className="w-full h-full object-cover"
+                    playsInline
+                    muted={!isHost}
+                />
+            </div>
 
-                {/* Development Viewport Grid Line Guide */}
-                <div className="bezel-overlay" />
-                <div className="absolute text-white bottom-4 left-4 bg-black/50 px-3 py-1 rounded text-xs backdrop-blur font-mono border border-white/10 z-50">
-                    R{r + 1} : C{c + 1}
+            <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: showControls ? 1 : 0 }}
+                transition={{ duration: 0.3 }}
+                className={`absolute inset-0 z-[60] bg-gradient-to-t from-black/80 via-transparent to-black/60 flex flex-col justify-between p-6 ${!showControls ? 'pointer-events-none' : ''}`}
+            >
+                <div className="flex justify-between items-center">
+                    <button
+                        onClick={() => navigate('/')}
+                        className="p-3 bg-neutral-900/50 backdrop-blur-md rounded-full border border-white/10 hover:bg-white/10 transition"
+                    >
+                        <X className="w-6 h-6" />
+                    </button>
+                    
+                    <div className="flex items-center space-x-3">
+                        <div className="px-4 py-1.5 bg-[#e50914]/20 border border-[#e50914]/30 rounded-full text-xs font-bold tracking-widest text-[#e50914] flex items-center">
+                            <div className="w-2 h-2 rounded-full bg-[#e50914] mr-2 animate-pulse" />
+                            LIVE SYNC
+                        </div>
+                        <div className="px-4 py-1.5 bg-neutral-900/50 rounded-full text-xs font-medium border border-white/5">
+                            Device {deviceIndex !== null ? deviceIndex + 1 : '-'}/{devicesCount}
+                        </div>
+                    </div>
                 </div>
 
                 {isHost && (
-                    <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center space-x-4 bg-neutral-900/80 backdrop-blur border border-neutral-700 p-3 rounded-full z-50 hover:opacity-100 opacity-20 transition-opacity">
-                        <button
+                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">
+                        <motion.button
+                            whileHover={{ scale: 1.1 }}
+                            whileTap={{ scale: 0.9 }}
                             onClick={togglePlay}
-                            className="w-12 h-12 bg-white rounded-full flex items-center justify-center hover:bg-neutral-200 transition text-black shadow-lg"
+                            className="w-24 h-24 bg-white/10 backdrop-blur-xl border border-white/20 rounded-full flex items-center justify-center hover:bg-white/20 transition-all duration-300 group"
                         >
-                            {playback.isPlaying ? <Pause className="w-5 h-5 fill-black" /> : <Play className="w-5 h-5 fill-black" />}
-                        </button>
+                            {playback.isPlaying ? (
+                                <Pause className="w-10 h-10 text-white fill-white group-hover:scale-110 transition" />
+                            ) : (
+                                <Play className="w-10 h-10 text-white fill-white group-hover:scale-110 transition ml-2 transition-transform translate-x-1" />
+                            )}
+                        </motion.button>
                     </div>
                 )}
+
+                <div className="space-y-6">
+                    {isHost ? (
+                        <div className="group relative pt-4">
+                            <input
+                                type="range"
+                                min="0"
+                                max={duration || 0}
+                                step="0.1"
+                                value={localCurrentTime}
+                                onChange={handleSeek}
+                                className="w-full h-1.5 bg-neutral-700 rounded-lg appearance-none cursor-pointer accent-[#e50914] hover:h-2 transition-all"
+                            />
+                            <div className="flex justify-between mt-3 text-[10px] font-mono text-neutral-400 tracking-tighter">
+                                <span>{formatTime(localCurrentTime)}</span>
+                                <span>{formatTime(duration)}</span>
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="w-full h-1 bg-neutral-800 rounded-full overflow-hidden">
+                            <div 
+                                className="h-full bg-[#e50914] transition-all duration-500 ease-linear"
+                                style={{ width: `${(localCurrentTime / (duration || 1)) * 100}%` }}
+                            />
+                        </div>
+                    )}
+
+                    <div className="flex items-center justify-between">
+                        <div className="flex items-center space-x-6">
+                            {isHost && (
+                                <button onClick={togglePlay} className="hover:text-[#e50914] transition">
+                                    {playback.isPlaying ? <Pause className="w-6 h-6 fill-current" /> : <Play className="w-6 h-6 fill-current" />}
+                                </button>
+                            )}
+                            
+                            <div className="flex items-center space-x-3 group/volume">
+                                <button
+                                    onClick={() => {
+                                        if (volume > 0) {
+                                            setVolume(0);
+                                            if (videoRef.current) videoRef.current.volume = 0;
+                                        } else {
+                                            setVolume(1);
+                                            if (videoRef.current) videoRef.current.volume = 1;
+                                        }
+                                    }}
+                                    className="hover:scale-110 transition"
+                                >
+                                    {volume === 0 ? <VolumeX className="w-5 h-5 text-neutral-400" /> : <Volume2 className="w-5 h-5" />}
+                                </button>
+                                <input
+                                    // ...
+
+                                    type="range"
+                                    min="0"
+                                    max="1"
+                                    step="0.01"
+                                    value={volume}
+                                    onChange={(e) => {
+                                        const v = parseFloat(e.target.value);
+                                        setVolume(v);
+                                        if (videoRef.current) videoRef.current.volume = v;
+                                    }}
+                                    className="w-0 group-hover/volume:w-20 transition-all duration-300 opacity-0 group-hover/volume:opacity-100 h-1 bg-neutral-700 accent-white"
+                                />
+                            </div>
+                        </div>
+
+                        <div className="hidden sm:flex flex-col items-end">
+                            <span className="text-[10px] uppercase tracking-[0.2em] text-neutral-500 font-bold">Sync Mode</span>
+                            <span className="text-sm font-medium">Aggressive Frame-Lock</span>
+                        </div>
+                    </div>
+                </div>
+            </motion.div>
+
+            <div className="absolute inset-0 pointer-events-none opacity-5 flex flex-col justify-between p-12 border-4 border-dashed border-white/20 z-0">
+                <div className="text-4xl font-black italic">TOP SECTOR</div>
+                <div className="text-4xl font-black italic text-right">BOTTOM SECTOR</div>
             </div>
-        </>
+        </div>
     );
 }
